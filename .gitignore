@@ -1,0 +1,36 @@
+
+# Rust / Cargo Build Artifacts (WAJIB diabaikan — ukurannya ratusan MB)
+
+/target/
+**/*.rs.bk
+*.pdb
+
+
+# Compiled Binaries, Logs & Local Configs
+
+*.exe
+*.dll
+*.lib
+*.log
+config.ini
+.env
+.env.*
+
+
+# IDE & Editor Settings
+
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+
+# OS Generated Files (Windows / macOS)
+
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
