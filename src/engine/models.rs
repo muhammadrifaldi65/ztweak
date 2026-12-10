@@ -3,6 +3,49 @@
 use std::fmt;
 use std::time::Duration;
 
+/// Read-only Windows storage and pagefile health snapshot for user diagnostics.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemHealthSummary {
+    pub system_drive_free_bytes: u64,
+    pub system_drive_total_bytes: u64,
+    pub pagefile_bytes: u64,
+    pub low_disk_space: bool,
+    pub pagefile_too_small: bool,
+}
+
+/// Optional per-application custom budget and limit mode used by [`crate::engine::SmartWatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppRule {
+    pub max_mb: u64,
+    pub mode: LimitMode,
+}
+
+/// Laptop / desktop power state queried from Windows (`GetSystemPowerStatus`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerStatus {
+    pub on_battery: bool,
+    pub battery_percent: Option<u8>,
+    pub battery_saver: bool,
+}
+
+/// One current-user Windows login startup entry (`HKCU\...\CurrentVersion\Run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupEntry {
+    pub name: String,
+    pub command: String,
+    pub enabled: bool,
+}
+
+/// Result of scanning or safely cleaning old (>24h) user temporary files (`%TEMP%`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TempCleanReport {
+    pub eligible_files: usize,
+    pub total_bytes: u64,
+    pub deleted_files: usize,
+    pub freed_bytes: u64,
+    pub skipped_in_use: usize,
+}
+
 /// Snapshot of overall physical RAM and commit/pagefile usage on the machine.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemMemoryStatus {
@@ -108,6 +151,9 @@ pub struct AppGroup {
     pub total_cpu_time_100ns: u64,
     /// `true` if the currently focused Windows foreground window belongs to this app.
     pub is_foreground: bool,
+    /// `true` if this app currently has at least one visible top-level desktop window
+    /// (distinguishes apps the user actually opened from silent background helpers).
+    pub has_visible_window: bool,
     /// `true` if this app is a critical Windows system component or `ztwk` itself.
     pub is_protected: bool,
 }
@@ -223,6 +269,8 @@ impl TweakReport {
 pub struct WatchPolicy {
     /// List of target application names (e.g. `["discord", "chrome"]`).
     pub targets: Vec<String>,
+    /// Optional per-application custom RAM budget & mode overrides (normalized app name -> [`AppRule`]).
+    pub per_app_rules: std::collections::HashMap<String, AppRule>,
     /// Polling interval between engine ticks.
     pub interval: Duration,
     /// Optional working set budget per application group (in bytes).
@@ -296,5 +344,11 @@ pub enum WatchEvent {
     RelaxedHardLimit {
         app_name: String,
         reason: SkipReason,
+    },
+    /// Sustained monotonic RAM growth was detected while an app sat idle in the background.
+    MemoryLeakDetected {
+        app_name: String,
+        growth_bytes: u64,
+        current_bytes: u64,
     },
 }

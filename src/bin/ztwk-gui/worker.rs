@@ -6,14 +6,17 @@
 
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ztwk::engine::models::{TweakReport, WatchEvent, WatchPolicy};
 use ztwk::engine::{MemoryEngine, SmartWatcher};
 use ztwk::format::{format_bytes, format_delta};
 
 const GAME_BOOST_COOLDOWN: Duration = Duration::from_secs(45);
+const RAM_RELIEF_COOLDOWN: Duration = Duration::from_secs(120);
+const RAM_RELIEF_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const FULLSCREEN_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const WAKE_GRACE_PERIOD: Duration = Duration::from_secs(45);
 const LOOP_SLICE: Duration = Duration::from_millis(250);
 
 /// Commands sent from the GUI or System Tray to the background worker.
@@ -22,7 +25,9 @@ pub enum WorkerCommand {
     StartWatch(WatchPolicy),
     StopWatch,
     SetAutoGameMode(bool),
+    SetAutoRamRelief { enabled: bool, threshold_percent: u32 },
     TriggerGameBoost,
+    PowerResumed,
     Shutdown,
 }
 
@@ -33,6 +38,7 @@ pub enum WorkerUpdate {
     SavedBytes(u64),
     WatchRunning(bool),
     FullscreenActive(bool),
+    LeakDetected(String),
 }
 
 /// Handle to the background automation thread. Safely stops and restores all
@@ -45,13 +51,25 @@ pub struct BackgroundWorker {
 
 impl BackgroundWorker {
     /// Spawns the background worker thread and returns its command/update handle.
-    pub fn spawn(initial_auto_game_mode: bool) -> Self {
+    pub fn spawn(
+        initial_auto_game_mode: bool,
+        initial_auto_ram_relief: bool,
+        initial_ram_relief_threshold: u32,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (upd_tx, upd_rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
             .name("ztwk-worker".to_string())
-            .spawn(move || worker_loop(cmd_rx, upd_tx, initial_auto_game_mode))
+            .spawn(move || {
+                worker_loop(
+                    cmd_rx,
+                    upd_tx,
+                    initial_auto_game_mode,
+                    initial_auto_ram_relief,
+                    initial_ram_relief_threshold,
+                )
+            })
             .ok();
 
         Self {
@@ -99,13 +117,19 @@ fn worker_loop(
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     upd_tx: mpsc::Sender<WorkerUpdate>,
     mut auto_game_mode: bool,
+    mut auto_ram_relief: bool,
+    mut ram_relief_threshold: u32,
 ) {
     let engine = MemoryEngine::new();
     let mut watcher: Option<SmartWatcher> = None;
     let mut last_watch_tick = Instant::now();
     let mut last_fs_check = Instant::now();
+    let mut last_relief_check = Instant::now();
     let mut in_fullscreen = false;
     let mut last_game_boost: Option<Instant> = None;
+    let mut last_ram_relief: Option<Instant> = None;
+    let mut wake_pause_until: Option<Instant> = None;
+    let mut last_wall_clock = SystemTime::now();
 
     loop {
         // Wait up to `LOOP_SLICE` for incoming commands so actions feel instant with ~0% CPU.
@@ -117,7 +141,10 @@ fn worker_loop(
                     &mut watcher,
                     &mut last_watch_tick,
                     &mut auto_game_mode,
+                    &mut auto_ram_relief,
+                    &mut ram_relief_threshold,
                     &mut last_game_boost,
+                    &mut wake_pause_until,
                     &upd_tx,
                 ) {
                     break;
@@ -130,7 +157,10 @@ fn worker_loop(
                         &mut watcher,
                         &mut last_watch_tick,
                         &mut auto_game_mode,
+                        &mut auto_ram_relief,
+                        &mut ram_relief_threshold,
                         &mut last_game_boost,
+                        &mut wake_pause_until,
                         &upd_tx,
                     ) {
                         return;
@@ -142,6 +172,27 @@ fn worker_loop(
         }
 
         let now = Instant::now();
+
+        // Detect Sleep/Hibernate wake via wall-clock jump (> 30s in one 250ms tick).
+        let curr_wall = SystemTime::now();
+        if let Ok(wall_gap) = curr_wall.duration_since(last_wall_clock)
+            && wall_gap.as_secs() >= 30
+        {
+            wake_pause_until = Some(now + WAKE_GRACE_PERIOD);
+            let _ = upd_tx.send(WorkerUpdate::Log(format!(
+                "[POWER] PC baru bangun dari Sleep — menjeda engine {} detik agar Windows pulih mulus.",
+                WAKE_GRACE_PERIOD.as_secs()
+            )));
+        }
+        last_wall_clock = curr_wall;
+
+        // Pause background trimming temporarily during Sleep/Wake grace period.
+        if let Some(until) = wake_pause_until {
+            if now < until {
+                continue;
+            }
+            wake_pause_until = None;
+        }
 
         // 1. Tick SmartWatcher reliably (works even while GUI is hidden in System Tray!).
         if let Some(ref mut w) = watcher
@@ -183,6 +234,46 @@ fn worker_loop(
                 let _ = upd_tx.send(WorkerUpdate::FullscreenActive(false));
             }
         }
+
+        // 3. Auto RAM Pressure Relief (Anti-Freeze Guard): rescues low-RAM PCs automatically.
+        if auto_ram_relief && now.duration_since(last_relief_check) >= RAM_RELIEF_CHECK_INTERVAL {
+            last_relief_check = now;
+            let cooldown_ok = last_ram_relief
+                .map(|t| now.duration_since(t) >= RAM_RELIEF_COOLDOWN)
+                .unwrap_or(true);
+
+            if cooldown_ok
+                && let Ok(mem) = engine.system_memory()
+                && mem.load_percent >= ram_relief_threshold
+            {
+                last_ram_relief = Some(now);
+                match engine.emergency_ram_relief() {
+                    Ok((apps, ws_saved, standby_freed)) => {
+                        let total = ws_saved.saturating_add(standby_freed);
+                        if total > 0 {
+                            let _ = upd_tx.send(WorkerUpdate::SavedBytes(total));
+                        }
+                        let cache_note = if standby_freed > 0 {
+                            format!(" + {} cache Standby", format_bytes(standby_freed))
+                        } else {
+                            String::new()
+                        };
+                        let _ = upd_tx.send(WorkerUpdate::Log(format!(
+                            "[ANTI-FREEZE] RAM {}% >= {}% -> meringankan {} app background ({} RAM{cache_note}).",
+                            mem.load_percent,
+                            ram_relief_threshold,
+                            apps,
+                            format_bytes(ws_saved),
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = upd_tx.send(WorkerUpdate::Log(format!(
+                            "[ANTI-FREEZE] Gagal: {err}"
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     // Guarantee clean restoration on shutdown.
@@ -195,13 +286,17 @@ fn worker_loop(
 }
 
 /// Returns `false` when the worker loop should exit (`Shutdown`).
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: WorkerCommand,
     engine: &MemoryEngine,
     watcher: &mut Option<SmartWatcher>,
     last_watch_tick: &mut Instant,
     auto_game_mode: &mut bool,
+    auto_ram_relief: &mut bool,
+    ram_relief_threshold: &mut u32,
     last_game_boost: &mut Option<Instant>,
+    wake_pause_until: &mut Option<Instant>,
     upd_tx: &mpsc::Sender<WorkerUpdate>,
 ) -> bool {
     match cmd {
@@ -249,8 +344,24 @@ fn handle_command(
             *auto_game_mode = enabled;
             true
         }
+        WorkerCommand::SetAutoRamRelief {
+            enabled,
+            threshold_percent,
+        } => {
+            *auto_ram_relief = enabled;
+            *ram_relief_threshold = threshold_percent.clamp(70, 95);
+            true
+        }
         WorkerCommand::TriggerGameBoost => {
             run_boost(engine, Instant::now(), last_game_boost, upd_tx);
+            true
+        }
+        WorkerCommand::PowerResumed => {
+            *wake_pause_until = Some(Instant::now() + WAKE_GRACE_PERIOD);
+            let _ = upd_tx.send(WorkerUpdate::Log(format!(
+                "[POWER] Windows bangun dari Sleep — menjeda engine {} detik.",
+                WAKE_GRACE_PERIOD.as_secs()
+            )));
             true
         }
         WorkerCommand::Shutdown => false,
@@ -330,6 +441,18 @@ fn emit_watch_events(events: &[WatchEvent], upd_tx: &mpsc::Sender<WorkerUpdate>)
             WatchEvent::RelaxedHardLimit { app_name, reason } => {
                 let _ = upd_tx.send(WorkerUpdate::Log(format!(
                     "[ANTI-LAG] {app_name}: Hard limit dilonggarkan ke Soft ({reason})"
+                )));
+            }
+            WatchEvent::MemoryLeakDetected {
+                app_name,
+                growth_bytes,
+                current_bytes,
+            } => {
+                let _ = upd_tx.send(WorkerUpdate::LeakDetected(app_name.clone()));
+                let _ = upd_tx.send(WorkerUpdate::Log(format!(
+                    "[LEAK] {app_name} naik +{} saat idle (sekarang {}) -> trim terarah.",
+                    format_bytes(*growth_bytes),
+                    format_bytes(*current_bytes),
                 )));
             }
         }

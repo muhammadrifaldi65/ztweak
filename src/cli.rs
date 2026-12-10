@@ -4,9 +4,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use ztwk::engine::models::{LimitMode, MemoryPriority};
 
-/// `ztwk` — Smart Windows RAM tweaking engine & CLI.
+/// `ztwk` — Smart Windows RAM Tweaking Engine & Hacker CLI (by: Frd).
 ///
-/// Run without arguments to launch the interactive menu.
+/// Run without arguments to launch the interactive hacker-green menu.
 #[derive(Debug, Parser)]
 #[command(name = "ztwk", version, about, long_about = None)]
 pub struct Cli {
@@ -25,6 +25,10 @@ pub enum Command {
         /// Filter applications by name (case-insensitive, e.g. `discord`).
         #[arg(short, long)]
         filter: Option<String>,
+
+        /// Include hidden background apps without an open desktop window.
+        #[arg(long, default_value_t = false)]
+        bg: bool,
 
         /// Include protected Windows system processes (marked `[SYSTEM]`).
         #[arg(long, default_value_t = false)]
@@ -47,11 +51,11 @@ pub enum Command {
         /// Target application name (e.g. `discord`).
         target: String,
 
-        /// Maximum working set RAM budget in MiB (minimum 8 MiB).
+        /// Maximum working set RAM budget in MiB (auto-clamped to safe floor in Hard mode).
         #[arg(long = "max-mb")]
         max_mb: u64,
 
-        /// Limit strategy: `soft` (recommended, safe for performance) or `hard` (strict cap).
+        /// Limit strategy: `soft` (recommended, safe) or `hard` (anti-lag floor enforced).
         #[arg(long, value_enum, default_value_t = CliLimitMode::Soft)]
         mode: CliLimitMode,
 
@@ -60,8 +64,7 @@ pub enum Command {
         priority: Option<CliMemoryPriority>,
     },
 
-    /// Smart background watcher: automatically lowers RAM usage when target apps are
-    /// idle in the background, and restores Normal priority the moment you switch back.
+    /// Smart background watcher: lowers RAM/CPU/Disk priority when idle, restores on focus.
     Watch {
         /// One or more target application names (e.g. `discord chrome spotify`).
         #[arg(required = true)]
@@ -71,7 +74,7 @@ pub enum Command {
         #[arg(long = "max-mb")]
         max_mb: Option<u64>,
 
-        /// Limit strategy when `--max-mb` is set (`soft` recommended).
+        /// Limit strategy when `--max-mb` is set (`soft` or `hard` Adaptive Anti-Lag).
         #[arg(long, value_enum, default_value_t = CliLimitMode::Soft)]
         mode: CliLimitMode,
 
@@ -103,6 +106,26 @@ pub enum Command {
         #[arg(long = "include-foreground", default_value_t = false)]
         include_foreground: bool,
     },
+
+    /// One-click Game Boost: trim & lower priority of all idle background apps now.
+    Boost,
+
+    /// Safe maintenance cleaner: old `%TEMP%` files (>24h) and/or Standby RAM Cache.
+    Clean {
+        /// Clean old unlocked `%TEMP%` files older than 24 hours.
+        #[arg(long, default_value_t = false)]
+        temp: bool,
+
+        /// Purge Windows Standby Memory Cache (requires Administrator).
+        #[arg(long, default_value_t = false)]
+        standby: bool,
+    },
+
+    /// List current-user Windows Startup apps (`HKCU\...\Run`).
+    Startup,
+
+    /// Display read-only system health (RAM, Drive C:, Windows Pagefile, Battery).
+    Health,
 
     /// Restore Normal memory priority, disable Efficiency Mode, and remove Hard limits.
     Reset {

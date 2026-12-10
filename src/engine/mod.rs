@@ -7,6 +7,7 @@
 //! - Exact original-state snapshots + PID-reuse verification + `Drop` restoration
 //! - Active background CPU & page-fault anti-thrashing guards inside [`SmartWatcher`]
 
+pub mod maintenance;
 pub mod models;
 pub mod safety;
 pub mod win32;
@@ -15,8 +16,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::engine::models::{
-    AppGroup, LimitMode, MemoryPriority, ProcessInfo, SafeLimitRecommendation, SkipReason,
-    SystemCpuTimes, SystemMemoryStatus, TweakReport, WatchEvent, WatchPolicy, WorkingSetLimit,
+    AppGroup, LimitMode, MemoryPriority, PowerStatus, ProcessInfo, SafeLimitRecommendation,
+    SkipReason, SystemCpuTimes, SystemHealthSummary, SystemMemoryStatus, TweakReport, WatchEvent,
+    WatchPolicy, WorkingSetLimit,
 };
 use crate::error::{Result, ZtwkError};
 use crate::format::normalize_app_name;
@@ -43,6 +45,12 @@ const HARD_RELAX_PAGE_FAULTS_PER_SEC: u64 = 800;
 const HARD_REENGAGE_CALM_FAULTS_PER_SEC: u64 = 200;
 /// Minimum calm duration (seconds) before Adaptive Hard Mode re-engages after an anti-lag relax.
 const HARD_REENGAGE_COOLDOWN_SECS: u64 = 90;
+/// Maximum dynamic trim cooldown (5 minutes) when SSD bounce-back protection triggers.
+const MAX_ADAPTIVE_TRIM_COOLDOWN_SECS: u64 = 300;
+/// Consecutive idle growth ticks required (~90s) before flagging a suspected background memory leak.
+const LEAK_CONSECUTIVE_GROWTH_TICKS: u32 = 18;
+/// Minimum net working set growth (128 MiB) while idle to trigger a memory-leak warning.
+const LEAK_MIN_GROWTH_BYTES: u64 = 128 * 1024 * 1024;
 /// Number of Windows 100-nanosecond ticks in one second.
 const TICKS_PER_SEC: f64 = 10_000_000.0;
 
@@ -112,6 +120,31 @@ impl MemoryEngine {
         win32::is_running_as_admin()
     }
 
+    /// Queries AC/Battery and Windows Battery Saver state.
+    pub fn power_status(&self) -> PowerStatus {
+        win32::query_power_status()
+    }
+
+    /// Performs a read-only storage and Windows Pagefile health check.
+    pub fn system_health(&self) -> SystemHealthSummary {
+        const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+
+        let (free_bytes, total_bytes) = win32::query_system_drive_space().unwrap_or((0, 0));
+        let pagefile_bytes = self
+            .system_memory()
+            .map(|m| m.commit_total_bytes.saturating_sub(m.total_bytes))
+            .unwrap_or(0);
+
+        SystemHealthSummary {
+            system_drive_free_bytes: free_bytes,
+            system_drive_total_bytes: total_bytes,
+            pagefile_bytes,
+            low_disk_space: total_bytes > 0 && free_bytes < FIVE_GIB,
+            pagefile_too_small: pagefile_bytes < ONE_GIB,
+        }
+    }
+
     /// Detects whether a fullscreen app/game is currently focused (excluding `ztwk` itself).
     pub fn fullscreen_foreground_pid(&self) -> Option<u32> {
         win32::foreground_fullscreen_pid().filter(|&pid| !safety::is_self_pid(pid))
@@ -124,6 +157,38 @@ impl MemoryEngine {
         win32::purge_standby_list()?;
         let after = self.system_memory()?.available_bytes;
         Ok((before, after))
+    }
+
+    /// Automatic high-RAM anti-freeze relief: trims idle non-foreground background apps
+    /// (>= 32 MiB) and, when running as Admin, clears the Windows Standby Cache.
+    ///
+    /// Returns `(apps_trimmed, working_set_saved_bytes, standby_freed_bytes)`.
+    pub fn emergency_ram_relief(&self) -> Result<(usize, u64, u64)> {
+        const MIN_RELIEF_APP_BYTES: u64 = 32 * 1024 * 1024;
+        let groups = self.list_app_groups(None, false)?;
+        let mut trimmed_apps = 0usize;
+        let mut ws_saved = 0u64;
+
+        for group in groups {
+            if group.is_foreground || group.total_working_set_bytes < MIN_RELIEF_APP_BYTES {
+                continue;
+            }
+            let report = self.trim_group(&group);
+            if report.succeeded > 0 {
+                trimmed_apps += 1;
+                ws_saved = ws_saved.saturating_add(report.saved_bytes());
+            }
+        }
+
+        let standby_freed = if self.is_admin() {
+            self.purge_standby_memory()
+                .map(|(before, after)| after.saturating_sub(before))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        Ok((trimmed_apps, ws_saved, standby_freed))
     }
 
     /// One-click Game Boost: trims unused RAM and lowers memory priority of all
@@ -163,6 +228,7 @@ impl MemoryEngine {
     ) -> Result<Vec<AppGroup>> {
         let processes = win32::list_processes()?;
         let fg_pid = win32::foreground_pid();
+        let visible_pids = win32::visible_window_pids();
         let normalized_filter = filter.map(normalize_app_name);
 
         let mut grouped: BTreeMap<String, AppGroup> = BTreeMap::new();
@@ -183,6 +249,7 @@ impl MemoryEngine {
             }
 
             let is_fg = fg_pid == Some(proc_info.pid);
+            let has_window = visible_pids.contains(&proc_info.pid) || is_fg;
             let entry = grouped.entry(key).or_insert_with(|| AppGroup {
                 exe_name: proc_info.exe_name.clone(),
                 processes: Vec::new(),
@@ -191,6 +258,7 @@ impl MemoryEngine {
                 total_page_faults: 0,
                 total_cpu_time_100ns: 0,
                 is_foreground: false,
+                has_visible_window: false,
                 is_protected: protected,
             });
 
@@ -207,6 +275,7 @@ impl MemoryEngine {
                 .total_cpu_time_100ns
                 .saturating_add(proc_info.cpu_time_100ns);
             entry.is_foreground |= is_fg;
+            entry.has_visible_window |= has_window;
             entry.is_protected |= protected;
             entry.processes.push(proc_info);
         }
@@ -478,6 +547,8 @@ struct ProcessSnapshot {
     /// Windows process creation timestamp (guards against PID reuse before restore!).
     creation_time_100ns: u64,
     original_priority: MemoryPriority,
+    original_cpu_priority_class: Option<u32>,
+    original_io_priority: Option<u32>,
     original_ws_limit: Option<WorkingSetLimit>,
     modified_ws_limit: bool,
     modified_efficiency: bool,
@@ -488,9 +559,18 @@ struct ProcessSnapshot {
 struct AppWatchState {
     last_foreground_at: Instant,
     last_trimmed_at: Option<Instant>,
+    /// Working set measured immediately before the last trim (for SSD bounce-back detection).
+    last_trim_before_bytes: u64,
+    /// Dynamic cooldown multiplier (1x -> 2x -> 4x) to protect SSD TBW if an app bounces back quickly.
+    effective_trim_cooldown_secs: u64,
     last_sample_at: Instant,
     last_cpu_time_100ns: u64,
     last_page_faults: u64,
+    /// Baseline working set when monotonic idle growth began (for Memory-Leak Detector).
+    leak_baseline_ws: u64,
+    last_observed_ws: u64,
+    consecutive_growth_ticks: u32,
+    leak_flagged: bool,
     is_background_throttled: bool,
     /// `true` when Adaptive Hard mode temporarily relaxed to Soft due to paging/CPU pressure.
     hard_limit_relaxed: bool,
@@ -564,6 +644,7 @@ impl SmartWatcher {
     /// Executes one monitoring cycle and returns any actions performed during this tick.
     pub fn tick(&mut self, engine: &MemoryEngine, now: Instant) -> Result<Vec<WatchEvent>> {
         let sys_mem = engine.system_memory()?;
+        let power = engine.power_status();
         // Never include protected Windows system processes in watch mode.
         let groups = engine.list_app_groups(None, false)?;
         let mut events = Vec::new();
@@ -575,6 +656,7 @@ impl SmartWatcher {
                 continue;
             }
             seen_keys.insert(key.clone());
+            let app_rule = self.policy.per_app_rules.get(&key).copied();
 
             let state = self.states.entry(key).or_insert_with(|| AppWatchState {
                 last_foreground_at: if group.is_foreground {
@@ -583,9 +665,15 @@ impl SmartWatcher {
                     now.checked_sub(self.policy.trim_idle_delay).unwrap_or(now)
                 },
                 last_trimmed_at: None,
+                last_trim_before_bytes: 0,
+                effective_trim_cooldown_secs: self.policy.trim_cooldown.as_secs().max(15),
                 last_sample_at: now,
                 last_cpu_time_100ns: group.total_cpu_time_100ns,
                 last_page_faults: group.total_page_faults,
+                leak_baseline_ws: group.total_working_set_bytes,
+                last_observed_ws: group.total_working_set_bytes,
+                consecutive_growth_ticks: 0,
+                leak_flagged: false,
                 is_background_throttled: false,
                 hard_limit_relaxed: false,
                 relaxed_at: None,
@@ -610,10 +698,21 @@ impl SmartWatcher {
             let live_pids: HashSet<u32> = group.processes.iter().map(|p| p.pid).collect();
             state.snapshots.retain(|pid, _| live_pids.contains(pid));
 
+            // Resolve effective limit mode & max budget (per-app rule overrides global default).
+            let (app_policy_mode, app_policy_max_bytes) = if let Some(rule) = app_rule {
+                (rule.mode, Some(rule.max_mb.saturating_mul(1024 * 1024)))
+            } else {
+                (self.policy.limit_mode, self.policy.max_working_set_bytes)
+            };
+
             // 1. Protect active foreground applications so UI stays 100% responsive.
             if group.is_foreground && !self.policy.include_foreground {
                 state.last_foreground_at = now;
                 state.last_skip_reason = None;
+                state.leak_baseline_ws = group.total_working_set_bytes;
+                state.last_observed_ws = group.total_working_set_bytes;
+                state.consecutive_growth_ticks = 0;
+                state.leak_flagged = false;
 
                 if state.is_background_throttled {
                     restore_state_snapshots(state);
@@ -631,9 +730,9 @@ impl SmartWatcher {
                     cpu_percent: bg_cpu_percent,
                 };
                 if state.is_background_throttled {
-                    lift_efficiency_mode(state);
+                    lift_background_cpu_throttling(state);
                     // In Adaptive Hard mode, also relax Hard cap to Soft so voice/audio never glitches.
-                    if self.policy.limit_mode == LimitMode::Hard && !state.hard_limit_relaxed {
+                    if app_policy_mode == LimitMode::Hard && !state.hard_limit_relaxed {
                         relax_hard_limit_to_soft(state, now);
                         events.push(WatchEvent::RelaxedHardLimit {
                             app_name: group.exe_name.clone(),
@@ -654,7 +753,7 @@ impl SmartWatcher {
             // 3. Adaptive Hard Anti-Lag Guard: if paging spikes while Hard mode is active,
             //    immediately relax to Soft mode before the user feels any stutter.
             if state.is_background_throttled
-                && self.policy.limit_mode == LimitMode::Hard
+                && app_policy_mode == LimitMode::Hard
                 && !state.hard_limit_relaxed
                 && faults_per_sec >= HARD_RELAX_PAGE_FAULTS_PER_SEC
             {
@@ -672,7 +771,7 @@ impl SmartWatcher {
             //     once the app has been calm (low CPU & low page faults) for >= 90 seconds.
             let mut should_reapply_hard = false;
             if state.hard_limit_relaxed
-                && self.policy.limit_mode == LimitMode::Hard
+                && app_policy_mode == LimitMode::Hard
                 && faults_per_sec < HARD_REENGAGE_CALM_FAULTS_PER_SEC
                 && state
                     .relaxed_at
@@ -689,6 +788,39 @@ impl SmartWatcher {
                 continue;
             }
 
+            // 4b. Background Memory-Leak Detector: detect monotonic RAM creep while idle.
+            let mut leak_triggered = false;
+            if bg_cpu_percent < 4 {
+                if group.total_working_set_bytes > state.last_observed_ws.saturating_add(1024 * 1024)
+                {
+                    if state.consecutive_growth_ticks == 0 {
+                        state.leak_baseline_ws = state.last_observed_ws;
+                    }
+                    state.consecutive_growth_ticks =
+                        state.consecutive_growth_ticks.saturating_add(1);
+
+                    let net_growth = group
+                        .total_working_set_bytes
+                        .saturating_sub(state.leak_baseline_ws);
+                    if state.consecutive_growth_ticks >= LEAK_CONSECUTIVE_GROWTH_TICKS
+                        && net_growth >= LEAK_MIN_GROWTH_BYTES
+                        && !state.leak_flagged
+                    {
+                        state.leak_flagged = true;
+                        leak_triggered = true;
+                        events.push(WatchEvent::MemoryLeakDetected {
+                            app_name: group.exe_name.clone(),
+                            growth_bytes: net_growth,
+                            current_bytes: group.total_working_set_bytes,
+                        });
+                    }
+                } else {
+                    state.consecutive_growth_ticks = 0;
+                    state.leak_baseline_ws = group.total_working_set_bytes;
+                }
+            }
+            state.last_observed_ws = group.total_working_set_bytes;
+
             // 5. Snapshot original settings & apply background profile to any newly tracked PIDs.
             let has_new_pids = group
                 .processes
@@ -699,9 +831,9 @@ impl SmartWatcher {
                 let effective_mode = if state.hard_limit_relaxed {
                     LimitMode::Soft
                 } else {
-                    self.policy.limit_mode
+                    app_policy_mode
                 };
-                let effective_max = self.policy.max_working_set_bytes.map(|max| {
+                let effective_max = app_policy_max_bytes.map(|max| {
                     if effective_mode == LimitMode::Hard {
                         max.max(recommend_safe_limits(&group).safe_hard_min_bytes)
                     } else {
@@ -722,6 +854,23 @@ impl SmartWatcher {
                         proc_info.pid,
                         self.policy.background_priority,
                     );
+
+                    // Gently lower Normal -> BelowNormal CPU priority & Normal -> Low Disk I/O
+                    // priority while idle in background so foreground apps/games win CPU & disk first.
+                    if let Some(snap) = state.snapshots.get_mut(&proc_info.pid) {
+                        if snap.original_cpu_priority_class.is_none()
+                            && let Ok(Some(orig_class)) =
+                                win32::lower_normal_priority_class(proc_info.pid)
+                        {
+                            snap.original_cpu_priority_class = Some(orig_class);
+                        }
+                        if snap.original_io_priority.is_none()
+                            && let Ok(Some(orig_io)) =
+                                win32::lower_normal_io_priority(proc_info.pid)
+                        {
+                            snap.original_io_priority = Some(orig_io);
+                        }
+                    }
 
                     if self.policy.enable_efficiency_mode
                         && win32::set_efficiency_mode(proc_info.pid, true).is_ok()
@@ -761,7 +910,7 @@ impl SmartWatcher {
                 state.is_background_throttled = true;
             }
 
-            // 5. Anti-Thrash Page-Fault Guard: back off from trimming if the app is paging heavily.
+            // 5b. Anti-Thrash Page-Fault Guard: back off from trimming if the app is paging heavily.
             if faults_per_sec >= THRASH_PAGE_FAULTS_PER_SEC_THRESHOLD {
                 let reason = SkipReason::HighPageFaultRate { faults_per_sec };
                 if state.last_skip_reason != Some(reason) {
@@ -776,22 +925,40 @@ impl SmartWatcher {
 
             state.last_skip_reason = None;
 
-            // 6. Smart Trim: only trim if system RAM >= threshold, cooldown elapsed,
-            //    and the app actually uses enough RAM to justify trimming.
-            let threshold_met = sys_mem.load_percent >= self.policy.ram_threshold_percent;
+            // 6. Smart Trim: skip periodic trimming during Windows Battery Saver unless RAM is
+            //    actually under heavy pressure (>= 85%), preserving laptop battery life.
+            let allow_trim_on_power = !power.battery_saver || sys_mem.load_percent >= 85;
+            let threshold_met =
+                leak_triggered || sys_mem.load_percent >= self.policy.ram_threshold_percent;
             let cooldown_elapsed = state
                 .last_trimmed_at
-                .map(|t| now.duration_since(t) >= self.policy.trim_cooldown)
+                .map(|t| now.duration_since(t).as_secs() >= state.effective_trim_cooldown_secs)
                 .unwrap_or(true);
-            let exceeds_budget = self
-                .policy
-                .max_working_set_bytes
-                .map(|limit| group.total_working_set_bytes > limit)
-                .unwrap_or(group.total_working_set_bytes >= MIN_WORTH_TRIMMING_BYTES);
+            let exceeds_budget = leak_triggered
+                || app_policy_max_bytes
+                    .map(|limit| group.total_working_set_bytes > limit)
+                    .unwrap_or(group.total_working_set_bytes >= MIN_WORTH_TRIMMING_BYTES);
 
-            if threshold_met && cooldown_elapsed && exceeds_budget {
+            if allow_trim_on_power && threshold_met && cooldown_elapsed && exceeds_budget {
+                // SSD Bounce-Back Guard: if the app rapidly refilled >= 80% of its pre-trim RAM,
+                // back off the cooldown (up to 5 min) so we never churn disk/SSD writes in a loop.
+                if state.last_trim_before_bytes > 0
+                    && group.total_working_set_bytes >= (state.last_trim_before_bytes * 4) / 5
+                {
+                    state.effective_trim_cooldown_secs = state
+                        .effective_trim_cooldown_secs
+                        .saturating_mul(2)
+                        .min(MAX_ADAPTIVE_TRIM_COOLDOWN_SECS);
+                } else {
+                    state.effective_trim_cooldown_secs = self.policy.trim_cooldown.as_secs().max(15);
+                }
+
                 let report = engine.trim_group(&group);
                 state.last_trimmed_at = Some(now);
+                state.last_trim_before_bytes = report.working_set_before;
+                state.last_observed_ws = report.working_set_after;
+                state.leak_baseline_ws = report.working_set_after;
+                state.consecutive_growth_ticks = 0;
                 if report.succeeded > 0 {
                     events.push(WatchEvent::Trimmed(report));
                 }
@@ -842,6 +1009,8 @@ fn capture_process_snapshot(proc_info: &ProcessInfo) -> ProcessSnapshot {
     ProcessSnapshot {
         creation_time_100ns: proc_info.creation_time_100ns,
         original_priority,
+        original_cpu_priority_class: None,
+        original_io_priority: None,
         original_ws_limit,
         modified_ws_limit: false,
         modified_efficiency: false,
@@ -871,6 +1040,14 @@ fn restore_state_snapshots(state: &mut AppWatchState) -> usize {
         }
 
         let _ = win32::set_memory_priority(pid, snap.original_priority);
+
+        if let Some(orig_cpu_class) = snap.original_cpu_priority_class {
+            let _ = win32::set_priority_class(pid, orig_cpu_class);
+        }
+
+        if let Some(orig_io) = snap.original_io_priority {
+            let _ = win32::set_io_priority(pid, orig_io);
+        }
 
         if snap.modified_efficiency {
             let _ = win32::set_efficiency_mode(pid, false);
@@ -905,13 +1082,22 @@ fn relax_hard_limit_to_soft(state: &mut AppWatchState, now: Instant) {
     state.relaxed_at = Some(now);
 }
 
-/// Disables EcoQoS only (keeps gentle soft/priority intact) when a background app starts
-/// active CPU work such as a Discord voice call or music playback.
-fn lift_efficiency_mode(state: &mut AppWatchState) {
+/// Immediately lifts EcoQoS and restores original CPU priority when a background app
+/// starts active work (such as a Discord voice call or Spotify playback).
+fn lift_background_cpu_throttling(state: &mut AppWatchState) {
     for (&pid, snap) in &mut state.snapshots {
-        if snap.modified_efficiency && verify_pid_identity(pid, snap.creation_time_100ns) {
+        if !verify_pid_identity(pid, snap.creation_time_100ns) {
+            continue;
+        }
+        if snap.modified_efficiency {
             let _ = win32::set_efficiency_mode(pid, false);
             snap.modified_efficiency = false;
+        }
+        if let Some(orig_cpu_class) = snap.original_cpu_priority_class.take() {
+            let _ = win32::set_priority_class(pid, orig_cpu_class);
+        }
+        if let Some(orig_io) = snap.original_io_priority.take() {
+            let _ = win32::set_io_priority(pid, orig_io);
         }
     }
 }
@@ -1066,6 +1252,7 @@ mod tests {
             total_page_faults: 0,
             total_cpu_time_100ns: 0,
             is_foreground: false,
+            has_visible_window: true,
             is_protected: false,
         };
         let light_rec = recommend_safe_limits(&light);
@@ -1087,6 +1274,7 @@ mod tests {
             total_page_faults: 0,
             total_cpu_time_100ns: 0,
             is_foreground: false,
+            has_visible_window: true,
             is_protected: false,
         };
         let discord_rec = recommend_safe_limits(&discord);
@@ -1117,6 +1305,7 @@ mod tests {
     fn rejects_protected_targets_in_watch_policy() {
         let policy = WatchPolicy {
             targets: vec!["dwm.exe".to_string()],
+            per_app_rules: HashMap::new(),
             interval: std::time::Duration::from_secs(5),
             max_working_set_bytes: None,
             limit_mode: LimitMode::Soft,

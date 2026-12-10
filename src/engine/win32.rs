@@ -5,12 +5,14 @@
 //! is wrapped in [`OwnedHandle`] (RAII) so handles are guaranteed to be closed via
 //! `CloseHandle` when dropped, even on early error returns.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, RECT,
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
+    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LUID, RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -19,33 +21,43 @@ use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
 };
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::System::Console::{
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+    SetConsoleMode, SetConsoleOutputCP,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Memory::{GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx};
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessInformation, GetProcessTimes, GetSystemTimes,
-    MEMORY_PRIORITY_INFORMATION, OpenProcess, OpenProcessToken,
+    BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetPriorityClass,
+    GetProcessInformation, GetProcessTimes, GetSystemTimes, MEMORY_PRIORITY_INFORMATION,
+    NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SET_QUOTA, ProcessMemoryPriority, ProcessPowerThrottling, SetProcessInformation,
+    PROCESS_SET_QUOTA, ProcessMemoryPriority, ProcessPowerThrottling, SetPriorityClass,
+    SetProcessInformation,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SW_SHOWNORMAL,
+    EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HWND_MESSAGE,
+    IsWindowVisible, PostMessageW, SW_SHOWNORMAL,
 };
 
 use crate::engine::models::{
-    LimitMode, MemoryPriority, ProcessInfo, ProcessMemoryMetrics, ProcessTimes, SystemCpuTimes,
-    SystemMemoryStatus, WorkingSetLimit,
+    LimitMode, MemoryPriority, PowerStatus, ProcessInfo, ProcessMemoryMetrics, ProcessTimes,
+    StartupEntry, SystemCpuTimes, SystemMemoryStatus, WorkingSetLimit,
 };
 use crate::error::{Result, ZtwkError};
 
@@ -163,6 +175,65 @@ pub fn foreground_pid() -> Option<u32> {
     }
 
     if pid == 0 { None } else { Some(pid) }
+}
+
+/// Returns the set of PIDs that currently own at least one real, visible top-level desktop window.
+///
+/// Filters out invisible helper windows, zero-sized message windows (e.g. closed Chrome
+/// running silently in background), owned toolbars, and Windows shell desktop hosts so the
+/// UI can show only applications the user actually has open.
+pub fn visible_window_pids() -> HashSet<u32> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is a valid mutable pointer to our local `HashSet<u32>` for the duration of `EnumWindows`.
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            // Skip owned helper/popup windows; real desktop apps have top-level unowned windows.
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return 1;
+            }
+            // Must have a non-empty window title.
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+            // Skip zero-sized hidden/message-only windows.
+            let mut rect: RECT = zeroed();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            if (rect.right - rect.left) <= 0 || (rect.bottom - rect.top) <= 0 {
+                return 1;
+            }
+            // Ignore desktop shell classes.
+            let mut class_buf = [0u16; 64];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if class_len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                if matches!(
+                    class_name.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                ) {
+                    return 1;
+                }
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                let set = &mut *(lparam as *mut HashSet<u32>);
+                set.insert(pid);
+            }
+            1
+        }
+    }
+
+    let mut pids: HashSet<u32> = HashSet::new();
+    // SAFETY: `EnumWindows` synchronously invokes `enum_proc` before returning, so `&mut pids` remains valid.
+    unsafe {
+        EnumWindows(Some(enum_proc), (&mut pids as *mut HashSet<u32>) as LPARAM);
+    }
+    pids
 }
 
 /// Queries working set, private bytes, and page fault count for a single process.
@@ -707,6 +778,114 @@ unsafe extern "system" {
         system_information: *const c_void,
         system_information_length: u32,
     ) -> i32;
+    fn NtQueryInformationProcess(
+        process_handle: HANDLE,
+        process_information_class: u32,
+        process_information: *mut c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn NtSetInformationProcess(
+        process_handle: HANDLE,
+        process_information_class: u32,
+        process_information: *const c_void,
+        process_information_length: u32,
+    ) -> i32;
+}
+
+const PROCESS_IO_PRIORITY_CLASS: u32 = 33;
+const IO_PRIORITY_LOW: u32 = 1;
+const IO_PRIORITY_NORMAL: u32 = 2;
+
+/// Queries the current Windows I/O priority (`0=VeryLow, 1=Low, 2=Normal, 3=High`) of a process.
+pub fn query_io_priority(pid: u32) -> Result<u32> {
+    let handle = OwnedHandle::open_process(
+        pid,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        "OpenProcess(QUERY_LIMITED_INFORMATION)",
+    )?;
+    let mut prio: u32 = IO_PRIORITY_NORMAL;
+    let mut returned: u32 = 0;
+
+    // SAFETY: `ProcessIoPriority` (33) writes a `u32` `IO_PRIORITY_HINT`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle.raw(),
+            PROCESS_IO_PRIORITY_CLASS,
+            (&mut prio as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return Err(ZtwkError::Win32 {
+            operation: "NtQueryInformationProcess(IoPriority)",
+            code: status as u32,
+        });
+    }
+    Ok(prio)
+}
+
+/// Sets the Windows I/O priority of a process (`0=VeryLow, 1=Low, 2=Normal`).
+pub fn set_io_priority(pid: u32, io_priority: u32) -> Result<()> {
+    let handle = OwnedHandle::open_process(
+        pid,
+        PROCESS_SET_INFORMATION,
+        "OpenProcess(SET_INFORMATION)",
+    )?;
+    // SAFETY: `ProcessIoPriority` (33) takes a `u32` `IO_PRIORITY_HINT`.
+    let status = unsafe {
+        NtSetInformationProcess(
+            handle.raw(),
+            PROCESS_IO_PRIORITY_CLASS,
+            (&io_priority as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(ZtwkError::Win32 {
+            operation: "NtSetInformationProcess(IoPriority)",
+            code: status as u32,
+        });
+    }
+    Ok(())
+}
+
+/// Gently lowers a `Normal` I/O priority process to `Low` while idle in background
+/// so foreground games and apps get priority disk access. Returns `Ok(Some(orig))` if changed.
+pub fn lower_normal_io_priority(pid: u32) -> Result<Option<u32>> {
+    let current = query_io_priority(pid)?;
+    if current != IO_PRIORITY_NORMAL {
+        return Ok(None);
+    }
+    set_io_priority(pid, IO_PRIORITY_LOW)?;
+    Ok(Some(current))
+}
+
+/// Queries free and total bytes on the Windows system drive (e.g. `C:\`) safely (read-only).
+pub fn query_system_drive_space() -> Option<(u64, u64)> {
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let root = format!("{drive}\\");
+    let wide = encode_utf16_null(&root);
+
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+
+    // SAFETY: `GetDiskFreeSpaceExW` writes valid `u64` byte counts.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some((free_avail, total_bytes))
+    }
 }
 
 /// Purges the Windows Standby Memory List (cached unused RAM) safely via `ntdll`.
@@ -829,4 +1008,228 @@ pub fn set_autostart(value_name: &str, exe_command: &str, enabled: bool) -> Resu
     }
 
     Ok(())
+}
+
+/// Queries whether the PC is on AC power, Battery, or Windows Battery Saver mode.
+pub fn query_power_status() -> PowerStatus {
+    // SAFETY: `SYSTEM_POWER_STATUS` is a plain C struct.
+    let mut sps: SYSTEM_POWER_STATUS = unsafe { zeroed() };
+    let ok = unsafe { GetSystemPowerStatus(&mut sps) };
+    if ok == 0 {
+        return PowerStatus::default();
+    }
+
+    // ACLineStatus: 0 = battery, 1 = AC plugged in, 255 = unknown.
+    let on_battery = sps.ACLineStatus == 0;
+    let battery_percent = if sps.BatteryLifePercent <= 100 {
+        Some(sps.BatteryLifePercent)
+    } else {
+        None
+    };
+    let battery_saver = sps.SystemStatusFlag != 0;
+
+    PowerStatus {
+        on_battery,
+        battery_percent,
+        battery_saver,
+    }
+}
+
+/// Queries the Win32 CPU priority class of a process (`NORMAL_PRIORITY_CLASS`, etc.).
+pub fn query_priority_class(pid: u32) -> Result<u32> {
+    let handle = OwnedHandle::open_process(
+        pid,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        "OpenProcess(QUERY_LIMITED_INFORMATION)",
+    )?;
+    // SAFETY: `GetPriorityClass` returns 0 on failure.
+    let class = unsafe { GetPriorityClass(handle.raw()) };
+    if class == 0 {
+        return Err(last_win32_error("GetPriorityClass"));
+    }
+    Ok(class)
+}
+
+/// Sets a process's Win32 CPU priority class.
+pub fn set_priority_class(pid: u32, priority_class: u32) -> Result<()> {
+    let handle = OwnedHandle::open_process(
+        pid,
+        PROCESS_SET_INFORMATION,
+        "OpenProcess(SET_INFORMATION)",
+    )?;
+    // SAFETY: Sets priority class on an owned handle with `PROCESS_SET_INFORMATION`.
+    let ok = unsafe { SetPriorityClass(handle.raw(), priority_class) };
+    if ok == 0 {
+        return Err(last_win32_error("SetPriorityClass"));
+    }
+    Ok(())
+}
+
+/// Gently lowers a `NORMAL_PRIORITY_CLASS` process to `BELOW_NORMAL_PRIORITY_CLASS`
+/// so active foreground apps feel snappier. Leaves non-Normal processes untouched.
+/// Returns `Ok(Some(original_class))` if lowered, or `Ok(None)` if left unchanged.
+pub fn lower_normal_priority_class(pid: u32) -> Result<Option<u32>> {
+    let current = query_priority_class(pid)?;
+    if current != NORMAL_PRIORITY_CLASS {
+        return Ok(None);
+    }
+    set_priority_class(pid, BELOW_NORMAL_PRIORITY_CLASS)?;
+    Ok(Some(current))
+}
+
+/// Lists all current-user startup programs registered in `HKCU\...\CurrentVersion\Run`.
+pub fn list_user_startup_entries() -> Vec<StartupEntry> {
+    let subkey = encode_utf16_null(RUN_REG_SUBKEY);
+    let mut hkey: HKEY = null_mut();
+
+    // SAFETY: Opens `HKCU\...\Run` for read-only enumeration.
+    let open_res =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
+    if open_res != ERROR_SUCCESS {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    let mut index: u32 = 0;
+
+    loop {
+        let mut name_buf = [0u16; 256];
+        let mut name_len: u32 = name_buf.len() as u32;
+        let mut value_type: u32 = 0;
+        let mut data_buf = [0u8; 2048];
+        let mut data_len: u32 = data_buf.len() as u32;
+
+        // SAFETY: Enumerates string values inside the opened Run key.
+        let res = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                null_mut(),
+                &mut value_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+
+        if res == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        index += 1;
+
+        if res != ERROR_SUCCESS {
+            continue;
+        }
+
+        let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        // Only expose string command entries (REG_SZ = 1, REG_EXPAND_SZ = 2).
+        if value_type == REG_SZ || value_type == 2 {
+            let u16_count = (data_len as usize) / 2;
+            let (chunks, _) = data_buf[..u16_count * 2].as_chunks::<2>();
+            let mut wide = Vec::with_capacity(chunks.len());
+            for &chunk in chunks {
+                wide.push(u16::from_le_bytes(chunk));
+            }
+            let command = decode_utf16_null_terminated(&wide);
+            if !name.is_empty() && !command.is_empty() {
+                entries.push(StartupEntry {
+                    name,
+                    command,
+                    enabled: true,
+                });
+            }
+        }
+    }
+
+    // SAFETY: Always closes the opened registry handle.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    entries
+}
+
+/// RAII single-instance mutex guard so double-clicking `ztwk-gui.exe` never creates
+/// duplicate instances or fighting SmartWatchers.
+pub struct SingleInstanceGuard {
+    _handle: OwnedHandle,
+}
+
+impl SingleInstanceGuard {
+    /// Tries to acquire a named process mutex. Returns `Ok(Some(guard))` if this is the
+    /// first running instance, or `Ok(None)` if another instance is already active.
+    pub fn acquire(mutex_name: &str) -> Result<Option<Self>> {
+        let wide = encode_utf16_null(mutex_name);
+        // SAFETY: Creates or opens a named kernel mutex for the current user session.
+        let raw = unsafe { CreateMutexW(null(), 0, wide.as_ptr()) };
+        if raw.is_null() {
+            return Err(last_win32_error("CreateMutexW"));
+        }
+
+        // SAFETY: Checks whether the mutex already existed before our call.
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle(raw);
+
+        if already_exists {
+            return Ok(None);
+        }
+
+        Ok(Some(Self { _handle: handle }))
+    }
+}
+
+/// Enables UTF-8 (`CP_UTF8`) and ANSI Virtual Terminal color sequences on Windows consoles
+/// so Unicode banners (`█`, `╔`, `═`) and green ANSI colors render cleanly in PowerShell & cmd.
+pub fn enable_windows_console_ansi() {
+    const CP_UTF8: u32 = 65001;
+    // SAFETY: Standard Win32 console configuration calls; failure is harmless when piped.
+    unsafe {
+        SetConsoleOutputCP(CP_UTF8);
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let mut mode: u32 = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                let _ = SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+/// Finds a top-level window belonging to the **current process** by its window title.
+///
+/// Verifies the owning PID via `GetWindowThreadProcessId` so it can never return
+/// another application's window.
+pub fn find_own_window_by_title(title: &str) -> Option<isize> {
+    let wide = encode_utf16_null(title);
+    // SAFETY: Searches top-level windows matching `title`.
+    let hwnd = unsafe { FindWindowW(null(), wide.as_ptr()) };
+    if hwnd.is_null() {
+        return None;
+    }
+
+    let mut pid: u32 = 0;
+    // SAFETY: Verifies this window belongs to our own process.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+
+    if pid == std::process::id() {
+        Some(hwnd as isize)
+    } else {
+        None
+    }
+}
+
+/// Sends a custom window message to an existing message-only tray window (`HWND_MESSAGE`)
+/// so a second launch smoothly restores the already-running GUI window.
+pub fn notify_existing_window(class_name: &str, msg: u32) -> bool {
+    let wide = encode_utf16_null(class_name);
+    // SAFETY: `FindWindowExW` with `HWND_MESSAGE` searches message-only windows cleanly.
+    let hwnd = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), wide.as_ptr(), null()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: Posts a notification message to our existing instance's tray window.
+    unsafe { PostMessageW(hwnd, msg, 0, 0) != 0 }
 }
